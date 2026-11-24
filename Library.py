@@ -1,5 +1,5 @@
 """
-Library Management System
+Library Management System in python
 Tkinter (screens) + SQLite (database). Single file, no extra installs.
 Run with:  python main.py
 """
