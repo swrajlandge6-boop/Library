@@ -12,6 +12,12 @@ DB = "library.db"
 CONDITIONS = ["Good", "Fair", "Damaged", "Lost"]
 ISSUABLE = ("Good", "Fair")
 FONT_FAMILY = "Segoe UI"
+SORT_OPTIONS = {
+    "Title (A-Z)": ("b.title COLLATE NOCASE ASC, b.serial_no ASC", False),
+    "Title (Z-A)": ("b.title COLLATE NOCASE DESC, b.serial_no ASC", False),
+    "Serial No. (Asc)": ("b.serial_no ASC", True),
+    "Serial No. (Desc)": ("b.serial_no DESC", True),
+}
 
 THEMES = {
     "dark": {
@@ -88,9 +94,30 @@ def add_book(serial_no, title, author, copies, condition):
                       [(serial_no, condition)] * copies)
 
 
-def search_books(text=""):
+def delete_book(serial_no):
+    with db() as c:
+        if not c.execute("SELECT 1 FROM books WHERE serial_no=?", (serial_no,)).fetchone():
+            raise ValueError(f"No book with serial no. '{serial_no}'.")
+        issued_count = c.execute(
+            "SELECT COUNT(*) FROM copies WHERE serial_no=? AND issued=1",
+            (serial_no,)
+        ).fetchone()[0]
+        if issued_count > 0:
+            raise ValueError(
+                f"Cannot delete '{serial_no}' while {issued_count} copy/copies are currently issued."
+            )
+        c.execute(
+            "DELETE FROM issues WHERE copy_id IN (SELECT copy_id FROM copies WHERE serial_no=?)",
+            (serial_no,)
+        )
+        c.execute("DELETE FROM copies WHERE serial_no=?", (serial_no,))
+        c.execute("DELETE FROM books WHERE serial_no=?", (serial_no,))
+
+
+def search_books(text="", sort_by="Title (A-Z)"):
     like = f"%{text}%"
-    sql = """
+    order_sql, numeric_serial = SORT_OPTIONS.get(sort_by, SORT_OPTIONS["Title (A-Z)"])
+    sql = f"""
         SELECT b.serial_no, b.title, b.author,
                COUNT(c.copy_id),
                COALESCE(SUM(c.issued), 0),
@@ -98,9 +125,21 @@ def search_books(text=""):
                                  THEN 1 ELSE 0 END), 0)
         FROM books b LEFT JOIN copies c ON c.serial_no = b.serial_no
         WHERE b.serial_no LIKE ? OR b.title LIKE ? OR b.author LIKE ?
-        GROUP BY b.serial_no ORDER BY b.title"""
+        GROUP BY b.serial_no ORDER BY {order_sql}"""
     with db() as c:
-        return c.execute(sql, (like, like, like)).fetchall()
+        rows = c.execute(sql, (like, like, like)).fetchall()
+    if numeric_serial:
+        descending = sort_by.endswith("(Desc)")
+        rows = sorted(
+            rows,
+            key=lambda r: (
+                0 if r[0].isdigit() else 1,
+                int(r[0]) if r[0].isdigit() else r[0].lower(),
+                r[0],
+            ),
+            reverse=descending,
+        )
+    return rows
 
 
 def issue_book(serial_no, borrower, days):
@@ -490,11 +529,23 @@ class App(tk.Tk):
         ttk.Label(search, text="Search (title / author / serial):").pack(side="left")
         self.v_search = tk.StringVar()
         self.v_search.trace_add("write", lambda *_: self.refresh_books())
-        ttk.Entry(search, textvariable=self.v_search, width=38).pack(side="left", padx=8)
+        ttk.Entry(search, textvariable=self.v_search, width=32).pack(side="left", padx=8)
+
+        ttk.Label(search, text="Sort by:").pack(side="left", padx=(8, 4))
+        self.v_sort = tk.StringVar(value="Title (A-Z)")
+        sort_box = ttk.Combobox(search, textvariable=self.v_sort,
+                                values=list(SORT_OPTIONS.keys()), state="readonly", width=18)
+        sort_box.pack(side="left")
+        sort_box.bind("<<ComboboxSelected>>", lambda *_: self.refresh_books())
 
         self.books_table = self.make_table(
             self.books_tab, ("Serial No", "Title", "Author", "Total Copies", "Issued", "Available"),
             (100, 300, 220, 100, 80, 90))
+
+        action_bar = ttk.Frame(self.books_tab)
+        action_bar.pack(fill="x", padx=4, pady=(0, 4))
+        ttk.Button(action_bar, text="Delete Selected Book", cursor="hand2",
+                   command=self.on_delete_book).pack(side="right")
 
     def on_add_book(self):
         serial, title, author = self.v_serial.get().strip(), self.v_title.get().strip(), self.v_author.get().strip()
@@ -516,8 +567,31 @@ class App(tk.Tk):
         self.refresh_all()
         messagebox.showinfo("Done", f"'{title}' added with {copies} copy/copies.")
 
+    def on_delete_book(self):
+        sel = self.books_table.selection()
+        if not sel:
+            messagebox.showwarning("Select a book", "Click a book in the table first.")
+            return
+        serial_no, title = self.books_table.item(sel[0], "values")[:2]
+        confirm = messagebox.askyesno(
+            "Confirm delete",
+            f"Delete '{title}' (Serial No. {serial_no}) and all its copy/issue history?"
+        )
+        if not confirm:
+            return
+        try:
+            delete_book(serial_no)
+        except ValueError as e:
+            messagebox.showerror("Cannot delete book", str(e))
+            return
+        self.refresh_all()
+        messagebox.showinfo("Deleted", f"'{title}' has been deleted.")
+
     def refresh_books(self):
-        self.fill_table(self.books_table, search_books(self.v_search.get().strip()))
+        self.fill_table(
+            self.books_table,
+            search_books(self.v_search.get().strip(), self.v_sort.get())
+        )
 
     # ---------- TAB 2: ISSUE / RETURN ----------
     def build_issue_tab(self):
@@ -614,5 +688,7 @@ class App(tk.Tk):
 
 
 if __name__ == "__main__":
+    setup_database()
+    App().mainloop()if __name__ == "__main__":
     setup_database()
     App().mainloop()
