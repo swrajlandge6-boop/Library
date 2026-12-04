@@ -11,6 +11,16 @@ from datetime import date, timedelta
 DB = "library.db"
 CONDITIONS = ["Good", "Fair", "Damaged", "Lost"]
 ISSUABLE = ("Good", "Fair")
+BOOK_TYPES = [
+    "Fiction",
+    "Non-Fiction",
+    "Autobiography",
+    "Biography",
+    "History",
+    "Science",
+    "Poetry",
+    "Other",
+]
 FONT_FAMILY = "Segoe UI"
 SORT_OPTIONS = {
     "Title (A-Z)": ("b.title COLLATE NOCASE ASC, b.serial_no ASC", False),
@@ -50,7 +60,8 @@ def setup_database():
         CREATE TABLE IF NOT EXISTS books (
             serial_no TEXT PRIMARY KEY,
             title     TEXT NOT NULL,
-            author    TEXT NOT NULL
+            author    TEXT NOT NULL,
+            book_type TEXT NOT NULL DEFAULT 'Other'
         );
         CREATE TABLE IF NOT EXISTS copies (
             copy_id   INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -85,11 +96,12 @@ def set_setting(key, value):
         c.execute("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)", (key, value))
 
 
-def add_book(serial_no, title, author, copies, condition):
+def add_book(serial_no, title, author, book_type, copies, condition):
     with db() as c:
         if c.execute("SELECT 1 FROM books WHERE serial_no=?", (serial_no,)).fetchone():
             raise ValueError(f"Serial no. '{serial_no}' already exists.")
-        c.execute("INSERT INTO books VALUES (?, ?, ?)", (serial_no, title, author))
+        c.execute("INSERT INTO books (serial_no, title, author, book_type) VALUES (?, ?, ?, ?)",
+                  (serial_no, title, author, book_type))
         c.executemany("INSERT INTO copies (serial_no, condition) VALUES (?, ?)",
                       [(serial_no, condition)] * copies)
 
@@ -118,16 +130,16 @@ def search_books(text="", sort_by="Title (A-Z)"):
     like = f"%{text}%"
     order_sql, numeric_serial = SORT_OPTIONS.get(sort_by, SORT_OPTIONS["Title (A-Z)"])
     sql = f"""
-        SELECT b.serial_no, b.title, b.author,
+        SELECT b.serial_no, b.title, b.author, b.book_type,
                COUNT(c.copy_id),
                COALESCE(SUM(c.issued), 0),
                COALESCE(SUM(CASE WHEN c.issued = 0 AND c.condition IN ('Good','Fair')
                                  THEN 1 ELSE 0 END), 0)
         FROM books b LEFT JOIN copies c ON c.serial_no = b.serial_no
-        WHERE b.serial_no LIKE ? OR b.title LIKE ? OR b.author LIKE ?
+        WHERE b.serial_no LIKE ? OR b.title LIKE ? OR b.author LIKE ? OR b.book_type LIKE ?
         GROUP BY b.serial_no ORDER BY {order_sql}"""
     with db() as c:
-        rows = c.execute(sql, (like, like, like)).fetchall()
+        rows = c.execute(sql, (like, like, like, like)).fetchall()
     if numeric_serial:
         descending = sort_by.endswith("(Desc)")
         rows = sorted(
@@ -333,8 +345,8 @@ class App(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title("Library Management System")
-        self.geometry("1000x640")
-        self.minsize(820, 520)
+        self.geometry("1040x640")
+        self.minsize(840, 520)
 
         top = ttk.Frame(self)
         top.pack(fill="x", padx=14, pady=(12, 6))
@@ -512,21 +524,24 @@ class App(tk.Tk):
         form.pack(fill="x", padx=4, pady=(4, 8))
 
         self.v_serial, self.v_title = tk.StringVar(), tk.StringVar()
-        self.v_author, self.v_copies = tk.StringVar(), tk.StringVar(value="1")
-        self.v_cond = tk.StringVar(value="Good")
+        self.v_author, self.v_type = tk.StringVar(), tk.StringVar(value=BOOK_TYPES[0])
+        self.v_copies, self.v_cond = tk.StringVar(value="1"), tk.StringVar(value="Good")
 
-        entries = [("Serial No.", self.v_serial), ("Title", self.v_title),
-                   ("Author", self.v_author), ("No. of Copies", self.v_copies)]
-        for i, (label, var) in enumerate(entries):
-            self._grid_field(form, label, ttk.Entry(form, textvariable=var, width=28), i // 2, i % 2)
+        self._grid_field(form, "Serial No.", ttk.Entry(form, textvariable=self.v_serial, width=28), 0, 0)
+        self._grid_field(form, "Title", ttk.Entry(form, textvariable=self.v_title, width=28), 0, 1)
+        self._grid_field(form, "Author", ttk.Entry(form, textvariable=self.v_author, width=28), 1, 0)
+        self._grid_field(form, "Type",
+                         ttk.Combobox(form, textvariable=self.v_type, values=BOOK_TYPES,
+                                      state="readonly", width=25), 1, 1)
+        self._grid_field(form, "No. of Copies", ttk.Entry(form, textvariable=self.v_copies, width=28), 2, 0)
         self._grid_field(form, "Condition",
                          ttk.Combobox(form, textvariable=self.v_cond, values=CONDITIONS,
-                                      state="readonly", width=25), 2, 0)
-        self._cta_button(form, "Add Book", self.on_add_book).grid(row=2, column=3, padx=6, pady=6, sticky="w")
+                                      state="readonly", width=25), 2, 1)
+        self._cta_button(form, "Add Book", self.on_add_book).grid(row=3, column=3, padx=6, pady=6, sticky="e")
 
         search = ttk.Frame(self.books_tab)
         search.pack(fill="x", padx=4, pady=(2, 0))
-        ttk.Label(search, text="Search (title / author / serial):").pack(side="left")
+        ttk.Label(search, text="Search (title / author / type / serial):").pack(side="left")
         self.v_search = tk.StringVar()
         self.v_search.trace_add("write", lambda *_: self.refresh_books())
         ttk.Entry(search, textvariable=self.v_search, width=32).pack(side="left", padx=8)
@@ -539,8 +554,9 @@ class App(tk.Tk):
         sort_box.bind("<<ComboboxSelected>>", lambda *_: self.refresh_books())
 
         self.books_table = self.make_table(
-            self.books_tab, ("Serial No", "Title", "Author", "Total Copies", "Issued", "Available"),
-            (100, 300, 220, 100, 80, 90))
+            self.books_tab,
+            ("Serial No", "Title", "Author", "Type", "Total Copies", "Issued", "Available"),
+            (95, 260, 190, 130, 95, 75, 85))
 
         action_bar = ttk.Frame(self.books_tab)
         action_bar.pack(fill="x", padx=4, pady=(0, 4))
@@ -548,7 +564,10 @@ class App(tk.Tk):
                    command=self.on_delete_book).pack(side="right")
 
     def on_add_book(self):
-        serial, title, author = self.v_serial.get().strip(), self.v_title.get().strip(), self.v_author.get().strip()
+        serial = self.v_serial.get().strip()
+        title = self.v_title.get().strip()
+        author = self.v_author.get().strip()
+        book_type = self.v_type.get().strip() or "Other"
         if not (serial and title and author):
             messagebox.showwarning("Missing details", "Please fill serial no., title and author.")
             return
@@ -556,16 +575,17 @@ class App(tk.Tk):
         if copies is None:
             return
         try:
-            add_book(serial, title, author, copies, self.v_cond.get())
+            add_book(serial, title, author, book_type, copies, self.v_cond.get())
         except ValueError as e:
             messagebox.showerror("Cannot add book", str(e))
             return
         for var in (self.v_serial, self.v_title, self.v_author):
             var.set("")
+        self.v_type.set(BOOK_TYPES[0])
         self.v_copies.set("1")
         self.v_cond.set("Good")
         self.refresh_all()
-        messagebox.showinfo("Done", f"'{title}' added with {copies} copy/copies.")
+        messagebox.showinfo("Done", f"'{title}' ({book_type}) added with {copies} copy/copies.")
 
     def on_delete_book(self):
         sel = self.books_table.selection()
@@ -688,7 +708,5 @@ class App(tk.Tk):
 
 
 if __name__ == "__main__":
-    setup_database()
-    App().mainloop()if __name__ == "__main__":
     setup_database()
     App().mainloop()
